@@ -2041,6 +2041,445 @@ async def merge_datasets(request: MergeRequest):
         raise HTTPException(status_code=500, detail=f"Error merging datasets: {str(e)}")
 
 
+# ==============================================================================
+# Commission Dashboard — dedicated endpoint
+# ==============================================================================
+
+# In-memory store for commission DataFrames (keyed by commission_id)
+commission_storage: Dict[str, pd.DataFrame] = {}
+
+def _normalize_network(value: str) -> Optional[str]:
+    """Map any réseau label to one of: AGA, A2P, Courtiers, CGP, N1, N2, N3, or None."""
+    if not isinstance(value, str):
+        return None
+    v = value.strip().upper()
+    if v in ("AGA",): return "AGA"
+    if v in ("A2P", "A 2P", "A2 P"): return "A2P"
+    if v in ("COURTIER", "COURTIERS", "COUR"): return "Courtiers"
+    if v in ("CGP",): return "CGP"
+    if v in ("N1",): return "N1"
+    if v in ("N2",): return "N2"
+    if v in ("N3",): return "N3"
+    return None
+
+
+def _find_column(df: pd.DataFrame, candidates: List[str]) -> Optional[str]:
+    """Return the first column name (case-insensitive) that matches one of the candidates."""
+    lowered = {c.lower(): c for c in df.columns}
+    for cand in candidates:
+        if cand.lower() in lowered:
+            return lowered[cand.lower()]
+    return None
+
+
+def _safe_float(v) -> Optional[float]:
+    try:
+        f = float(v)
+        return None if pd.isna(f) else f
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_commission_excel(contents: bytes, filename: str) -> Dict[str, Any]:
+    """
+    Parse an Excel/CSV file and build the structured payload expected by CommissionDashboard.
+    Handles two layouts:
+      A) Granular (one row per apporteur × period): detect réseau, montant, date, produit, statut columns.
+      B) Summary (pivot-style): réseau as columns, months as rows.
+    """
+    # ── Load file ─────────────────────────────────────────────────────────────
+    if filename.lower().endswith(".csv"):
+        sheets = {"Sheet1": pd.read_csv(io.BytesIO(contents))}
+    else:
+        xl = pd.ExcelFile(io.BytesIO(contents))
+        sheets = {sh: xl.parse(sh) for sh in xl.sheet_names}
+
+    # Flatten all sheets into one master df for granular parsing,
+    # but keep sheets accessible for pivot detection.
+    master_df = pd.concat(sheets.values(), ignore_index=True)
+    master_df.columns = [str(c).strip() for c in master_df.columns]
+
+    # ── Column detection ──────────────────────────────────────────────────────
+    col_reseau   = _find_column(master_df, ["reseau", "réseau", "network", "type_reseau", "type réseau", "canal", "distributeur_type"])
+    col_montant  = _find_column(master_df, ["montant", "commission", "remuneration", "rémunération", "amount", "montant_commission", "commission_versee"])
+    col_periode  = _find_column(master_df, ["mois", "periode", "période", "date", "month", "annee_mois", "date_versement"])
+    col_produit  = _find_column(master_df, ["produit", "product", "nature_produit", "type_produit", "gamme", "famille_produit"])
+    col_statut   = _find_column(master_df, ["statut", "status", "etat", "état", "paiement_statut"])
+    col_iban     = _find_column(master_df, ["iban", "bic_iban", "rib", "coordonnees_bancaires"])
+    col_solde    = _find_column(master_df, ["solde", "balance", "situation", "debit", "débit"])
+    col_apporteur  = _find_column(master_df, ["apporteur", "id_apporteur", "code_apporteur", "distributeur", "agent", "nom_apporteur", "nom apporteur"])
+    col_nom        = _find_column(master_df, ["nom_apporteur", "nom apporteur", "nom", "name", "prenom_nom", "raison_sociale"])
+    col_matricule  = _find_column(master_df, ["matricule", "mat", "id_agent", "code_agent", "identifiant"])
+    col_num_ptf    = _find_column(master_df, ["num_ptf", "num ptf", "numero_ptf", "numéro_ptf", "num_contrat", "numero_contrat", "no_contrat", "contrat", "ptf", "portfolio"])
+    col_taux       = _find_column(master_df, ["taux_commission", "taux", "rate", "taux_remuneration"])
+    col_ref        = _find_column(master_df, ["reference_dossier", "reference", "ref", "num_dossier", "dossier"])
+    col_agence     = _find_column(master_df, ["code_agence", "agence", "code_agence", "agency"])
+    col_prime      = _find_column(master_df, ["montant_prime", "prime", "cotisation", "assiette"])
+
+    # ── Current period detection ───────────────────────────────────────────────
+    current_period = None
+    prev_period    = None
+    if col_periode:
+        try:
+            master_df["_parsed_date"] = pd.to_datetime(master_df[col_periode], errors="coerce", dayfirst=True)
+            current_period = master_df["_parsed_date"].max()
+            # Try to find the same month one year earlier
+            if pd.notna(current_period):
+                prev_period = current_period - pd.DateOffset(years=1)
+        except Exception:
+            pass
+
+    # ── Helper: aggregate by réseau ───────────────────────────────────────────
+    def agg_by_reseau(df_in: pd.DataFrame) -> Dict[str, Dict]:
+        result: Dict[str, Dict] = {}
+        if col_reseau and col_montant:
+            grp = df_in.groupby(col_reseau)[col_montant].agg(["sum", "count"]).reset_index()
+            for _, row in grp.iterrows():
+                net = _normalize_network(str(row[col_reseau]))
+                if net:
+                    result[net] = {"montant": round(float(row["sum"]) / 1000, 1), "nb": int(row["count"])}
+        return result
+
+    # ── Section 1 — Monthly network breakdown ─────────────────────────────────
+    # Current month
+    if col_periode and pd.notna(current_period):
+        cur_mask = master_df["_parsed_date"].dt.to_period("M") == current_period.to_period("M")
+        df_cur = master_df[cur_mask]
+        prev_mask = master_df["_parsed_date"].dt.to_period("M") == prev_period.to_period("M") if pd.notna(prev_period) else pd.Series(False, index=master_df.index)
+        df_prev = master_df[prev_mask]
+    else:
+        df_cur = master_df
+        df_prev = pd.DataFrame()
+
+    cur_by_net  = agg_by_reseau(df_cur)
+    prev_by_net = agg_by_reseau(df_prev)
+
+    networks = ["AGA", "A2P", "Courtiers", "CGP", "N1", "N2", "N3"]
+    network_table = []
+    total_cur, total_prev, total_nb = 0.0, 0.0, 0
+    for net in networks:
+        if net not in cur_by_net:
+            continue
+        cur_m  = cur_by_net[net]["montant"]
+        prev_m = prev_by_net.get(net, {}).get("montant", 0)
+        nb     = cur_by_net[net]["nb"]
+        var    = round((cur_m - prev_m) / prev_m * 100, 1) if prev_m else None
+        total_cur  += cur_m
+        total_prev += prev_m
+        total_nb   += nb
+        network_table.append({"reseau": net, "montant": round(cur_m, 1), "nb": nb, "var": var})
+
+    total_var = round((total_cur - total_prev) / total_prev * 100, 1) if total_prev else None
+    network_table.append({"reseau": "TOTAL", "montant": round(total_cur, 1), "nb": total_nb, "var": total_var, "isTotal": True})
+
+    # Bar chart data
+    monthly_comparison = []
+    if prev_by_net:
+        monthly_comparison.append({
+            "reseau": f"Période N-1",
+            **{n: round(prev_by_net.get(n, {}).get("montant", 0), 1) for n in networks if n in cur_by_net or n in prev_by_net}
+        })
+    monthly_comparison.append({
+        "reseau": f"Période N",
+        **{n: round(cur_by_net.get(n, {}).get("montant", 0), 1) for n in networks if n in cur_by_net}
+    })
+
+    # Pie data
+    pie_amount  = [{"name": r["reseau"], "value": r["montant"]} for r in network_table if not r.get("isTotal") and r["montant"] > 0]
+    pie_distrib = [{"name": r["reseau"], "value": r["nb"]} for r in network_table if not r.get("isTotal") and r["nb"] > 0]
+
+    # ── Section 2 — Annual monthly evolution ──────────────────────────────────
+    annual_monthly = []
+    annual_by_product = []
+
+    MONTH_FR = {1:"Jan", 2:"Fév", 3:"Mar", 4:"Avr", 5:"Mai", 6:"Jun",
+                7:"Jul", 8:"Aoû", 9:"Sep", 10:"Oct", 11:"Nov", 12:"Déc"}
+
+    if col_periode and col_montant and "_parsed_date" in master_df:
+        df_dated = master_df.dropna(subset=["_parsed_date"])
+
+        if pd.notna(current_period):
+            cur_year  = current_period.year
+            prev_year = cur_year - 1
+
+            def monthly_total(year):
+                mask = df_dated["_parsed_date"].dt.year == year
+                return df_dated[mask].groupby(df_dated[mask]["_parsed_date"].dt.month)[col_montant].sum()
+
+            cur_monthly  = monthly_total(cur_year)
+            prev_monthly = monthly_total(prev_year)
+
+            for m in range(1, 13):
+                cy = _safe_float(cur_monthly.get(m, None))
+                py = _safe_float(prev_monthly.get(m, None))
+                annual_monthly.append({
+                    "month": MONTH_FR[m],
+                    "y23": round(cy / 1000, 1) if cy is not None else None,
+                    "y22": round(py / 1000, 1) if py is not None else None,
+                })
+
+        # By product
+        if col_produit and col_montant:
+            df_cur_prod = df_cur if not df_cur.empty else master_df
+            grp_prod = df_cur_prod.groupby(col_produit)
+
+            known_nets = [n for n in networks if n in cur_by_net]
+            rows_prod = {}
+            if col_reseau:
+                for (prod, reseau), sub in df_cur_prod.groupby([col_produit, col_reseau]):
+                    net = _normalize_network(str(reseau))
+                    if net and net in known_nets:
+                        rows_prod.setdefault(str(prod), {n: 0.0 for n in known_nets})
+                        rows_prod[str(prod)][net] += float(sub[col_montant].sum())
+            else:
+                for prod, sub in grp_prod:
+                    rows_prod[str(prod)] = {known_nets[0]: float(sub[col_montant].sum())} if known_nets else {}
+
+            for prod, net_vals in rows_prod.items():
+                row_d = {"produit": prod}
+                total_p = 0.0
+                for n in known_nets:
+                    v = round(net_vals.get(n, 0) / 1000, 1)
+                    row_d[n] = v
+                    total_p += v
+                row_d["total"] = round(total_p, 1)
+                annual_by_product.append(row_d)
+
+    # ── Section 3 — Failed payments ───────────────────────────────────────────
+    failed_debit_table = []
+    failed_iban_table  = []
+    failed_debit_history = []
+    failed_iban_history  = []
+
+    if col_solde and col_montant:
+        df_debit = master_df[master_df[col_solde].astype(str).str.lower().str.contains("debit|négatif|débiteur", na=False, regex=True)]
+        if not df_debit.empty:
+            grp_d = agg_by_reseau(df_debit)
+            for net, vals in grp_d.items():
+                failed_debit_table.append({"reseau": net, "comptes": vals["nb"], "montant": round(-vals["montant"], 1)})
+            tot_d = sum(v["montant"] for v in grp_d.values())
+            tot_n = sum(v["nb"] for v in grp_d.values())
+            failed_debit_table.append({"reseau": "TOTAL", "comptes": tot_n, "montant": round(-tot_d, 1), "isTotal": True})
+
+    if col_iban:
+        df_no_iban = master_df[master_df[col_iban].isna() | (master_df[col_iban].astype(str).str.strip() == "")]
+        if not df_no_iban.empty and col_montant:
+            grp_i = agg_by_reseau(df_no_iban)
+            for net, vals in grp_i.items():
+                failed_iban_table.append({"reseau": net, "comptes": vals["nb"], "montant": round(vals["montant"], 1)})
+            tot_i = sum(v["montant"] for v in grp_i.values())
+            tot_in = sum(v["nb"] for v in grp_i.values())
+            failed_iban_table.append({"reseau": "TOTAL", "comptes": tot_in, "montant": round(tot_i, 1), "isTotal": True})
+
+    # Time series for failed payments
+    if col_periode and "_parsed_date" in master_df and col_montant:
+        df_dated = master_df.dropna(subset=["_parsed_date"])
+        if col_solde:
+            df_d2 = df_dated[df_dated[col_solde].astype(str).str.lower().str.contains("debit|négatif|débiteur", na=False, regex=True)]
+            if not df_d2.empty:
+                ts = df_d2.groupby(df_d2["_parsed_date"].dt.to_period("M"))[col_montant].sum()
+                for period, val in sorted(ts.items()):
+                    failed_debit_history.append({"month": str(period), "montant": round(-float(val) / 1000, 1)})
+        if col_iban:
+            df_i2 = df_dated[df_dated[col_iban].isna() | (df_dated[col_iban].astype(str).str.strip() == "")]
+            if not df_i2.empty and col_montant:
+                ts_i = df_i2.groupby(df_i2["_parsed_date"].dt.to_period("M"))[col_montant].sum()
+                for period, val in sorted(ts_i.items()):
+                    failed_iban_history.append({"month": str(period), "montant": round(float(val) / 1000, 1)})
+
+    # ── KPIs ──────────────────────────────────────────────────────────────────
+    kpis = {
+        "total_montant": round(total_cur, 1),
+        "total_nb": total_nb,
+        "total_var": total_var,
+        "by_reseau": {r["reseau"]: {"montant": r["montant"], "nb": r["nb"], "var": r.get("var")} for r in network_table if not r.get("isTotal")},
+    }
+
+    # ── Detected columns summary (helps user understand what was parsed) ───────
+    detected = {
+        "reseau":     col_reseau,
+        "montant":    col_montant,
+        "periode":    col_periode,
+        "produit":    col_produit,
+        "statut":     col_statut,
+        "iban":       col_iban,
+        "solde":      col_solde,
+        "apporteur":  col_nom or col_apporteur,
+        "matricule":  col_matricule,
+        "num_ptf":    col_num_ptf,
+        "taux":       col_taux,
+        "ref":        col_ref,
+        "agence":     col_agence,
+        "prime":      col_prime,
+    }
+
+    # ── Column mapping — sent back so frontend can build search results ────────
+    col_map = {k: v for k, v in {
+        "reseau":    col_reseau,
+        "montant":   col_montant,
+        "periode":   col_periode,
+        "produit":   col_produit,
+        "statut":    col_statut,
+        "iban":      col_iban,
+        "solde":     col_solde,
+        "nom":       col_nom or col_apporteur,
+        "matricule": col_matricule,
+        "num_ptf":   col_num_ptf,
+        "taux":      col_taux,
+        "ref":       col_ref,
+        "agence":    col_agence,
+        "prime":     col_prime,
+    }.items() if v is not None}
+
+    return {
+        "kpis": kpis,
+        "monthly_comparison": monthly_comparison,
+        "network_table": network_table,
+        "pie_amount": pie_amount,
+        "pie_distrib": pie_distrib,
+        "annual_monthly": annual_monthly,
+        "annual_by_product": annual_by_product,
+        "failed_debit_table": failed_debit_table,
+        "failed_iban_table": failed_iban_table,
+        "failed_debit_history": failed_debit_history,
+        "failed_iban_history": failed_iban_history,
+        "detected_columns": detected,
+        "col_map": col_map,
+        "row_count": len(master_df),
+        "period_label": str(current_period.strftime("%B %Y")) if (current_period is not None and pd.notna(current_period)) else None,
+    }
+
+
+@api_router.post("/commission-upload")
+async def commission_upload(file: UploadFile = File(...)):
+    """Parse an Excel or CSV commission file and return structured data for CommissionDashboard."""
+    try:
+        contents = await file.read()
+        result = _parse_commission_excel(contents, file.filename)
+
+        # Store the raw DataFrame for later search queries
+        commission_id = str(uuid.uuid4())
+        if file.filename.lower().endswith(".csv"):
+            df_raw = pd.read_csv(io.BytesIO(contents))
+        else:
+            xl = pd.ExcelFile(io.BytesIO(contents))
+            df_raw = pd.concat([xl.parse(sh) for sh in xl.sheet_names], ignore_index=True)
+        df_raw.columns = [str(c).strip() for c in df_raw.columns]
+        commission_storage[commission_id] = df_raw
+
+        result["commission_id"] = commission_id
+        return result
+    except Exception as e:
+        logger.error(f"Commission upload error: {e}", exc_info=True)
+        raise HTTPException(status_code=400, detail=f"Impossible de parser le fichier : {str(e)}")
+
+
+@api_router.get("/commission-search/{commission_id}")
+async def commission_search(commission_id: str, query: str = "", field: str = "auto"):
+    """
+    Search commission data by num_ptf or matricule.
+    field: 'num_ptf' | 'matricule' | 'auto' (tries both)
+    Returns matching rows with all available fields.
+    """
+    if commission_id not in commission_storage:
+        raise HTTPException(status_code=404, detail="Session expirée — veuillez re-uploader le fichier.")
+
+    df = commission_storage[commission_id]
+    query = query.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Requête vide.")
+
+    # Detect search columns
+    col_matricule = _find_column(df, ["matricule", "mat", "id_agent", "code_agent", "identifiant"])
+    col_num_ptf   = _find_column(df, ["num_ptf", "num ptf", "numero_ptf", "numéro_ptf", "num_contrat",
+                                       "numero_contrat", "no_contrat", "contrat", "ptf", "portfolio"])
+
+    search_cols = []
+    if field == "matricule" and col_matricule:
+        search_cols = [col_matricule]
+    elif field == "num_ptf" and col_num_ptf:
+        search_cols = [col_num_ptf]
+    else:  # auto — try both
+        if col_num_ptf:   search_cols.append(col_num_ptf)
+        if col_matricule: search_cols.append(col_matricule)
+
+    if not search_cols:
+        raise HTTPException(status_code=400, detail="Colonnes num_ptf / matricule introuvables dans le fichier.")
+
+    # Filter rows
+    mask = pd.Series(False, index=df.index)
+    for col in search_cols:
+        mask |= df[col].astype(str).str.strip().str.upper() == query.upper()
+
+    matched = df[mask].copy()
+    if matched.empty:
+        return {"found": False, "query": query, "rows": [], "summary": {}}
+
+    # Replace NaN for JSON serialisation
+    matched = matched.where(pd.notna(matched), other=None)
+
+    # Build a human-readable summary
+    col_montant  = _find_column(df, ["montant", "commission", "remuneration", "rémunération", "amount", "montant_commission"])
+    col_nom      = _find_column(df, ["nom_apporteur", "nom apporteur", "nom", "name", "prenom_nom", "raison_sociale"])
+    col_reseau   = _find_column(df, ["reseau", "réseau", "network", "type_reseau", "type réseau", "canal"])
+    col_produit  = _find_column(df, ["produit", "product", "nature_produit", "type_produit", "gamme", "famille_produit"])
+    col_statut   = _find_column(df, ["statut", "status", "etat", "état", "paiement_statut"])
+    col_iban     = _find_column(df, ["iban", "bic_iban", "rib"])
+    col_solde    = _find_column(df, ["solde", "balance", "situation", "debit", "débit"])
+    col_taux     = _find_column(df, ["taux_commission", "taux", "rate"])
+    col_prime    = _find_column(df, ["montant_prime", "prime", "cotisation", "assiette"])
+    col_periode  = _find_column(df, ["mois", "periode", "période", "date", "month", "date_versement"])
+    col_agence   = _find_column(df, ["code_agence", "agence"])
+    col_ref      = _find_column(df, ["reference_dossier", "reference", "ref", "num_dossier", "dossier"])
+
+    summary: Dict[str, Any] = {
+        "nb_lignes": len(matched),
+        "matched_field": search_cols[0] if len(search_cols) == 1 else "auto",
+    }
+    if col_nom and col_nom in matched.columns:
+        noms = matched[col_nom].dropna().unique().tolist()
+        summary["nom"] = noms[0] if len(noms) == 1 else noms[:5]
+    if col_reseau and col_reseau in matched.columns:
+        summary["reseau"] = matched[col_reseau].dropna().unique().tolist()
+    if col_montant and col_montant in matched.columns:
+        total_m = matched[col_montant].apply(pd.to_numeric, errors="coerce").sum()
+        summary["total_commission"] = round(float(total_m), 2)
+    if col_prime and col_prime in matched.columns:
+        total_p = matched[col_prime].apply(pd.to_numeric, errors="coerce").sum()
+        summary["total_prime"] = round(float(total_p), 2)
+    if col_taux and col_taux in matched.columns:
+        taux_vals = matched[col_taux].apply(pd.to_numeric, errors="coerce").dropna()
+        if not taux_vals.empty:
+            summary["taux_moyen"] = round(float(taux_vals.mean()), 4)
+    if col_produit and col_produit in matched.columns:
+        summary["produits"] = matched[col_produit].dropna().unique().tolist()
+    if col_statut and col_statut in matched.columns:
+        summary["statuts"] = matched[col_statut].dropna().value_counts().to_dict()
+    if col_iban and col_iban in matched.columns:
+        iban_vals = matched[col_iban].dropna().unique().tolist()
+        summary["iban"] = iban_vals[0] if len(iban_vals) == 1 else iban_vals
+    if col_solde and col_solde in matched.columns:
+        summary["solde"] = matched[col_solde].dropna().unique().tolist()
+    if col_periode and col_periode in matched.columns:
+        summary["periodes"] = sorted(matched[col_periode].dropna().astype(str).unique().tolist())
+    if col_agence and col_agence in matched.columns:
+        summary["agence"] = matched[col_agence].dropna().unique().tolist()
+    if col_ref and col_ref in matched.columns:
+        summary["references"] = matched[col_ref].dropna().unique().tolist()[:10]
+
+    # Return raw rows (max 200 for perf)
+    rows = convert_numpy_types(matched.head(200).to_dict(orient="records"))
+
+    return {
+        "found": True,
+        "query": query,
+        "nb_total": len(matched),
+        "summary": summary,
+        "columns": list(matched.columns),
+        "rows": rows,
+    }
+
+
 # Include the router in the main app
 app.include_router(api_router)
 

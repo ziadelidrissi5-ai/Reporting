@@ -10,6 +10,7 @@ import {
   FileText,
   Plus,
   Spinner,
+  Coins,
 } from "@phosphor-icons/react";
 import { Button } from "@/components/ui/button";
 import {
@@ -19,6 +20,7 @@ import {
   DropdownMenuTrigger,
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
+import { useNavigate, useLocation } from "react-router-dom";
 
 export function Header({
   theme,
@@ -34,6 +36,10 @@ export function Header({
   isLoading,
   hasDataset,
 }) {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const onCommissionsPage = location.pathname === "/commissions";
+
   return (
     <header className="header-sticky border-b border-border px-6 py-3">
       <div className="flex items-center justify-between">
@@ -54,7 +60,7 @@ export function Header({
           </div>
 
           {/* Dataset Info Badge */}
-          {datasetInfo && (
+          {datasetInfo && !onCommissionsPage && (
             <div className="hidden md:flex items-center gap-2 px-3 py-1 bg-secondary rounded border border-border">
               <Database className="h-4 w-4 text-muted-foreground" />
               <span className="text-sm font-medium truncate max-w-[200px]">
@@ -69,7 +75,19 @@ export function Header({
 
         {/* Navigation & Actions */}
         <div className="flex items-center gap-2">
-          {hasDataset && (
+          {/* Commissions shortcut — always visible */}
+          <Button
+            variant={onCommissionsPage ? "default" : "outline"}
+            size="sm"
+            onClick={() => navigate(onCommissionsPage ? "/" : "/commissions")}
+            data-testid="nav-commissions-btn"
+            className="hidden sm:flex"
+          >
+            <Coins className="h-4 w-4 mr-1" />
+            Apporteurs d&apos;affaires
+          </Button>
+
+          {hasDataset && !onCommissionsPage && (
             <>
               {/* View Toggle */}
               <div className="hidden sm:flex items-center gap-1 p-1 bg-secondary rounded">
@@ -172,16 +190,18 @@ export function Header({
           )}
 
           {/* New Dataset */}
-          <Button
-            variant="default"
-            size="sm"
-            onClick={onNewDataset}
-            data-testid="new-dataset-btn"
-            className="bg-accent hover:bg-accent/90"
-          >
-            <Plus className="h-4 w-4 mr-1" />
-            <span className="hidden sm:inline">Nouveau jeu de donnees</span>
-          </Button>
+          {!onCommissionsPage && (
+            <Button
+              variant="default"
+              size="sm"
+              onClick={onNewDataset}
+              data-testid="new-dataset-btn"
+              className="bg-accent hover:bg-accent/90"
+            >
+              <Plus className="h-4 w-4 mr-1" />
+              <span className="hidden sm:inline">Nouveau jeu de donnees</span>
+            </Button>
+          )}
 
           {/* Theme Toggle */}
           <Button

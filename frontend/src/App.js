@@ -15,6 +15,7 @@ import { ReportGenerator } from "@/components/ReportGenerator";
 import { FilterPanel } from "@/components/FilterPanel";
 import { MergeDatasetModal } from "@/components/MergeDatasetModal";
 import { SheetSelector } from "@/components/SheetSelector";
+import { CommissionDashboard } from "@/components/CommissionDashboard";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || "http://localhost:8000";
 const API = `${BACKEND_URL}/api`;
@@ -394,6 +395,7 @@ function App() {
     <BrowserRouter>
       <Routes>
         <Route path="/" element={<MainApp />} />
+        <Route path="/commissions" element={<CommissionDashboard />} />
         <Route path="*" element={<MainApp />} />
       </Routes>
     </BrowserRouter>
